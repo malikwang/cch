@@ -19,6 +19,7 @@ SOURCE="${CCH_SOURCE:-all}"
 FORCE_REBUILD=0
 PRINT_CACHE=0
 KIRO_TAKEOVER="${CCH_KIRO_TAKEOVER:-1}"
+CODEX_TAKEOVER="${CCH_CODEX_TAKEOVER:-1}"
 BLACKLIST_FILE="${CCH_BLACKLIST_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cch/blacklist}"
 BLACKLIST_ENABLED=1
 
@@ -32,7 +33,7 @@ Usage:
 Options:
   -s, --source SOURCE   Source to search: all, claude, codex, kiro (default: all)
   -r, --rebuild         Force rebuild cache before searching
-      --no-takeover     Do not close the process holding a locked Kiro session
+      --no-takeover     Do not close the process holding a locked Kiro/Codex session
       --no-blacklist    Do not filter sessions matching blacklist keywords
       --clean           Remove cch cache and rebuild
       --cache           Print cache directory and exit
@@ -52,6 +53,7 @@ Environment:
   CCH_CACHE_DIR  Cache dir (default: ~/.cache/cch)
   CCH_SOURCE     Default source: all, claude, codex, kiro
   CCH_KIRO_TAKEOVER  Set to 0 to refuse instead of closing a locked Kiro session
+  CCH_CODEX_TAKEOVER Set to 0 to refuse instead of closing a locked Codex session
   CCH_BLACKLIST      Newline-separated keywords; sessions whose first message contains any are hidden
   CCH_BLACKLIST_FILE Blacklist file path (default: ~/.config/cch/blacklist)
 USAGE
@@ -209,6 +211,120 @@ kiro_report_locked() {
     } >&2
 }
 
+# Print the PID of a live codex process that currently holds the session's
+# rollout .jsonl open (the "active writer"). Codex refuses a second writer per
+# thread, so resuming while one is alive fails with
+# "already has an active writer (code -32600)". Unlike Kiro, the codex lock
+# files under ~/.codex/thread-writer-locks are empty advisory flocks that carry
+# no PID, so the holder is found via lsof/fuser on the rollout file. Prints
+# nothing when the file is free or when neither tool is available.
+codex_active_writer_pid() {
+    writer_jsonl="$1"
+    [ -f "$writer_jsonl" ] || return 0
+    writer_pids=""
+    if command -v lsof >/dev/null 2>&1; then
+        writer_pids=$(lsof -t -- "$writer_jsonl" 2>/dev/null)
+    elif command -v fuser >/dev/null 2>&1; then
+        writer_pids=$(fuser "$writer_jsonl" 2>/dev/null | tr -s ' ' '\n')
+    else
+        return 0
+    fi
+    for wp in $writer_pids; do
+        [ "$wp" = "$$" ] && continue
+        kill -0 "$wp" 2>/dev/null || continue
+        case "$(ps -o args= -p "$wp" 2>/dev/null)" in
+            *codex*) printf '%s\n' "$wp"; return 0 ;;
+        esac
+    done
+    return 0
+}
+
+# The file is held by the codex-linux-x64 helper binary. Walk up to the
+# interactive `codex` process (the node wrapper the user can see and quit).
+# Stops before non-codex parents such as a `jvs codex` launcher whose own
+# executable is not codex.
+codex_writer_owner_pid() {
+    owner_pid="$1"
+    while :; do
+        owner_ppid=$(ps -o ppid= -p "$owner_pid" 2>/dev/null | tr -d ' ')
+        case "$owner_ppid" in
+            ''|0|1) break ;;
+        esac
+        case "$(ps -o args= -p "$owner_ppid" 2>/dev/null)" in
+            */bin/codex|*/bin/codex\ *|*codex-linux-x64*) owner_pid="$owner_ppid" ;;
+            *) break ;;
+        esac
+    done
+    printf '%s\n' "$owner_pid"
+}
+
+# Free a codex thread held by a live writer so the session can be resumed here.
+# Asks the interactive codex process to quit, escalates to SIGKILL, and kills
+# the file-holding helper if it lingers. Conversation history is flushed to the
+# rollout .jsonl continuously, so closing the writer does not lose anything.
+codex_takeover_writer() {
+    take_writer_pid="$1"
+    take_jsonl="$2"
+    take_owner=$(codex_writer_owner_pid "$take_writer_pid")
+    take_tty=$(ps -o tty= -p "$take_owner" 2>/dev/null | tr -d ' ')
+    if [ -n "$take_tty" ] && [ "$take_tty" != "?" ]; then
+        echo "cch: session was open in PID $take_owner (tty $take_tty), closing it to take over" >&2
+    else
+        echo "cch: session was open in PID $take_owner, closing it to take over" >&2
+    fi
+    kill "$take_owner" 2>/dev/null
+    take_waited=0
+    while [ "$take_waited" -lt 50 ]; do
+        kill -0 "$take_owner" 2>/dev/null || break
+        sleep 0.1
+        take_waited=$((take_waited + 1))
+    done
+    if kill -0 "$take_owner" 2>/dev/null; then
+        echo "cch: PID $take_owner ignored SIGTERM, sending SIGKILL" >&2
+        kill -9 "$take_owner" 2>/dev/null
+        sleep 0.3
+    fi
+    # If the file-holding helper is a different PID and still alive, drop it too.
+    if [ "$take_writer_pid" != "$take_owner" ] && kill -0 "$take_writer_pid" 2>/dev/null; then
+        kill -9 "$take_writer_pid" 2>/dev/null
+        sleep 0.3
+    fi
+    if [ -n "$(codex_active_writer_pid "$take_jsonl")" ]; then
+        echo "Error: Codex session is still held by a live writer after closing PID $take_owner." >&2
+        return 1
+    fi
+    return 0
+}
+
+# Used with --no-takeover: explain why we refuse resuming a locked codex thread.
+codex_report_locked() {
+    holder_pid=$(codex_writer_owner_pid "$1")
+    locked_sid="$2"
+    locked_cwd="$3"
+    holder_tty=$(ps -o tty= -p "$holder_pid" 2>/dev/null | tr -d ' ')
+    holder_started=$(ps -o lstart= -p "$holder_pid" 2>/dev/null | sed 's/^[[:space:]]*//')
+    {
+        echo "Error: Codex session $locked_sid is already open in another process."
+        printf 'Holder: PID %s' "$holder_pid"
+        if [ -n "$holder_tty" ] && [ "$holder_tty" != "?" ]; then
+            printf ' on tty %s' "$holder_tty"
+        fi
+        if [ -n "$holder_started" ]; then
+            printf ' (started %s)' "$holder_started"
+        fi
+        echo
+        echo
+        echo "Resuming it fails with 'already has an active writer' because Codex allows"
+        echo "only one writer per thread."
+        echo "Options:"
+        if [ -n "$holder_tty" ] && [ "$holder_tty" != "?" ]; then
+            echo "  1. Go back to /dev/$holder_tty and keep using the session there."
+        fi
+        echo "  2. Quit that session, or run: kill $holder_pid   (history is already on disk)"
+        echo "  3. Let cch close it for you: drop --no-takeover (the default)."
+    } >&2
+}
+
 query_parts=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -230,6 +346,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-takeover)
             KIRO_TAKEOVER=0
+            CODEX_TAKEOVER=0
             shift
             ;;
         --no-blacklist)
@@ -713,6 +830,15 @@ if [ -n "$selected" ]; then
     elif [ "$key" = "ctrl-j" ]; then
         echo "$jsonl_path"
     elif [ "$source" = "codex" ]; then
+        codex_writer=$(codex_active_writer_pid "$jsonl_path")
+        if [ -n "$codex_writer" ]; then
+            if [ "$CODEX_TAKEOVER" != "0" ]; then
+                codex_takeover_writer "$codex_writer" "$jsonl_path" || exit 1
+            else
+                codex_report_locked "$codex_writer" "$session_id" "$cwd"
+                exit 1
+            fi
+        fi
         if [ "$key" = "ctrl-r" ]; then
             cd "$cwd" && exec codex resume --dangerously-bypass-approvals-and-sandbox "$session_id"
         else

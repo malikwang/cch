@@ -13,7 +13,7 @@
 - 通过 `--source claude`、`--source codex`、`--source kiro` 或 `--source all` 按来源过滤。
 - 在 `fzf` 右侧窗口预览命中的会话内容。
 - 使用 `Ctrl-R` 直接恢复选中的会话。
-- 恢复 Kiro 会话前检测会话锁，若仍被其他进程占用则自动关闭占用进程并接管，而不是卡在初始化。
+- 恢复 Kiro / Codex 会话前检测占用，若仍被其他进程打开则自动关闭占用进程并接管，而不是卡在初始化或报错。
 - 使用 `Ctrl-P` 输出预览文件路径，使用 `Ctrl-J` 输出原始 JSONL 文件路径。
 - 按黑名单关键词隐藏无关会话（例如子代理提示词自动生成的会话，只匹配会话首条消息）。
 - 支持强制重建缓存或清理缓存后重建。
@@ -72,11 +72,11 @@ cch -s kiro keyword         # 只搜索 Kiro 会话
 cch --rebuild               # 强制重建缓存
 cch --clean                 # 清理缓存并重建
 cch --cache                 # 输出缓存目录
-cch --no-takeover           # 会话锁被占用时直接报错，不关闭占用进程
+cch --no-takeover           # 会话被占用时直接报错，不关闭占用进程（Kiro/Codex）
 cch --no-blacklist          # 忽略黑名单，显示全部会话
 ```
 
-## Kiro 会话锁
+## Kiro / Codex 会话占用
 
 `kiro-cli` 打开会话时会加一把按会话的锁。在第二个终端恢复同一个会话 id，TUI 会
 永远停在 `Initializing...`：底层 ACP 其实已经返回了
@@ -91,6 +91,14 @@ cch --no-blacklist          # 忽略黑名单，显示全部会话
 
 加 `--no-takeover`（或设 `CCH_KIRO_TAKEOVER=0`）则不动别的进程，`cch` 会直接
 报错，并打印占用进程的 PID、tty、启动时间和几种处理方式。
+
+Codex 是同类问题、机制不同：它每个 thread 只允许一个 writer，在别处还开着的会话
+再 `codex resume` 会失败并报 `thread ... already has an active writer (code -32600)`。
+Codex 自己在 `~/.codex/thread-writer-locks` 下的锁文件是空的建议性 flock，不记录
+PID，所以 `cch` 用 `lsof`（没有则回退 `fuser`）在会话的 rollout `.jsonl` 上找出存活的
+writer。默认会先关闭持有的 `codex` 进程再恢复；加 `--no-takeover`（或设
+`CCH_CODEX_TAKEOVER=0`）则改为拒绝并打印占用者。当 `lsof`、`fuser` 都不可用时跳过
+检测（恢复行为与之前一致）。
 
 ## 黑名单
 
@@ -132,6 +140,7 @@ Post-Analysis Review Agent
 - `CCH_CACHE_DIR`：缓存目录，默认 `~/.cache/cch`。
 - `CCH_SOURCE`：默认搜索来源，可选 `all`、`claude`、`codex` 或 `kiro`。
 - `CCH_KIRO_TAKEOVER`：设为 `0` 时不关闭占用进程、直接报错，等价于 `--no-takeover`。
+- `CCH_CODEX_TAKEOVER`：设为 `0` 时不关闭占用的 Codex 进程、直接报错，等价于 `--no-takeover`。
 - `CCH_BLACKLIST`：换行分隔的关键词；首条消息命中任一关键词的会话会被隐藏。
 - `CCH_BLACKLIST_FILE`：黑名单文件路径，默认 `~/.config/cch/blacklist`。
 

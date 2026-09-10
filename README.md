@@ -13,7 +13,7 @@ It builds a lightweight cache from local JSONL session files, lets you fuzzy-sea
 - Filter by source with `--source claude`, `--source codex`, `--source kiro`, or `--source all`.
 - Preview selected conversations in `fzf`.
 - Resume directly with `Ctrl-R`.
-- Detect Kiro sessions that are still open in another process and close the holder so the resume works instead of hanging.
+- Detect Kiro and Codex sessions that are still open in another process and close the holder so the resume works instead of hanging.
 - Print preview or raw JSONL paths with `Ctrl-P` and `Ctrl-J`.
 - Hide noisy sessions (e.g. sub-agent prompts) whose first message matches blacklist keywords.
 - Rebuild or clean the cache when needed.
@@ -72,11 +72,11 @@ cch -s kiro keyword         # search Kiro conversations only
 cch --rebuild               # force rebuild cache
 cch --clean                 # remove cache and rebuild
 cch --cache                 # print cache directory
-cch --no-takeover           # refuse instead of closing a locked Kiro session
+cch --no-takeover           # refuse instead of closing a locked Kiro/Codex session
 cch --no-blacklist          # show all sessions, ignoring blacklist keywords
 ```
 
-## Locked Kiro sessions
+## Locked Kiro and Codex sessions
 
 `kiro-cli` takes a per-session lock while a session is open. Resuming the same
 session id from a second terminal makes the TUI sit at `Initializing...`
@@ -95,6 +95,16 @@ Stale locks whose owner is already gone are ignored.
 Pass `--no-takeover` (or set `CCH_KIRO_TAKEOVER=0`) to leave the other process
 alone. `cch` then refuses, printing the holder's PID, tty and start time along
 with the ways out.
+
+Codex has the same problem with a different mechanism: it allows only one
+writer per thread, so resuming a session that is still open elsewhere fails with
+`thread ... already has an active writer (code -32600)`. Codex's own lock files
+under `~/.codex/thread-writer-locks` are empty advisory flocks that record no
+PID, so `cch` finds the live writer with `lsof` (falling back to `fuser`) on the
+session's rollout `.jsonl`. By default it closes the holding `codex` process
+before resuming; pass `--no-takeover` (or set `CCH_CODEX_TAKEOVER=0`) to refuse
+and print the holder instead. Detection is skipped when neither `lsof` nor
+`fuser` is available (the resume then behaves as before).
 
 ## Blacklist
 
@@ -140,6 +150,7 @@ for a single run.
 - `CCH_CACHE_DIR`: cache directory, default `~/.cache/cch`.
 - `CCH_SOURCE`: default source filter, one of `all`, `claude`, `codex`, or `kiro`.
 - `CCH_KIRO_TAKEOVER`: set to `0` to refuse instead of closing a locked Kiro session, same as `--no-takeover`.
+- `CCH_CODEX_TAKEOVER`: set to `0` to refuse instead of closing a locked Codex session, same as `--no-takeover`.
 - `CCH_BLACKLIST`: newline-separated keywords; any session whose first message contains one is hidden.
 - `CCH_BLACKLIST_FILE`: blacklist file path, default `~/.config/cch/blacklist`.
 
