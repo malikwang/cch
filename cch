@@ -5,6 +5,8 @@
 
 set -o pipefail
 
+ORIG_ARGS=("$@")
+
 CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude/projects}"
 CODEX_DIR="${CODEX_DIR:-$HOME/.codex/sessions}"
 KIRO_DIR="${KIRO_DIR:-$HOME/.kiro/sessions}"
@@ -22,6 +24,10 @@ KIRO_TAKEOVER="${CCH_KIRO_TAKEOVER:-1}"
 CODEX_TAKEOVER="${CCH_CODEX_TAKEOVER:-1}"
 BLACKLIST_FILE="${CCH_BLACKLIST_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cch/blacklist}"
 BLACKLIST_ENABLED=1
+ALIAS_FILE="${CCH_ALIAS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cch/aliases}"
+LIST_ALIASES=0
+UNALIAS_NAME=""
+ALIAS_JUMP=""
 
 usage() {
     cat <<USAGE
@@ -29,21 +35,24 @@ cch - search Claude Code, Codex, and Kiro conversation history
 
 Usage:
   cch [options] [initial query...]
+  cch @NAME                 Resume the session aliased as NAME directly
 
 Options:
   -s, --source SOURCE   Source to search: all, claude, codex, kiro (default: all)
   -r, --rebuild         Force rebuild cache before searching
       --no-takeover     Do not close the process holding a locked Kiro/Codex session
       --no-blacklist    Do not filter sessions matching blacklist keywords
+      --aliases         List saved session aliases and exit
+      --unalias NAME    Remove the alias NAME and exit
       --clean           Remove cch cache and rebuild
       --cache           Print cache directory and exit
   -h, --help            Show this help
 
 Keys:
-  Enter   output resume command
-  Ctrl-R  directly resume selected conversation
-  Ctrl-P  output preview file path
-  Ctrl-J  output raw JSONL file path
+  Enter   resume selected conversation (same as Ctrl-R)
+  Ctrl-A  alias the selected session (prompts for a name)
+  Ctrl-X  remove the selected session's alias
+  Tab     show only aliased sessions
 
 Environment:
   CLAUDE_DIR     Claude history dir (default: ~/.claude/projects)
@@ -56,6 +65,7 @@ Environment:
   CCH_CODEX_TAKEOVER Set to 0 to refuse instead of closing a locked Codex session
   CCH_BLACKLIST      Newline-separated keywords; sessions whose first message contains any are hidden
   CCH_BLACKLIST_FILE Blacklist file path (default: ~/.config/cch/blacklist)
+  CCH_ALIAS_FILE     Alias file path (default: ~/.config/cch/aliases)
 USAGE
 }
 
@@ -325,6 +335,123 @@ codex_report_locked() {
     } >&2
 }
 
+# ---- Session aliases -------------------------------------------------------
+# Aliases live in a plain TSV: <alias>\t<source>\t<session_id>. They let you tag
+# a few sessions and jump straight to them (cch @name) or surface them in fzf.
+
+# Print "<source>\t<session_id>" for an exact alias name, or nothing.
+alias_lookup_target() {
+    [ -f "$ALIAS_FILE" ] || return 0
+    awk -F'\t' -v nm="$1" '$1==nm {print $2 "\t" $3; exit}' "$ALIAS_FILE"
+}
+
+# Save an alias, replacing any existing entry with the same name or that already
+# points at the same session, so a name maps to exactly one session and vice versa.
+alias_add() {
+    aa_name="$1"; aa_src="$2"; aa_sid="$3"
+    mkdir -p "$(dirname "$ALIAS_FILE")"
+    aa_tmp=$(mktemp "${TMPDIR:-/tmp}/cch-alias.XXXXXX")
+    if [ -f "$ALIAS_FILE" ]; then
+        awk -F'\t' -v nm="$aa_name" -v s="$aa_src" -v id="$aa_sid" \
+            '!($1==nm || ($2==s && $3==id))' "$ALIAS_FILE" > "$aa_tmp"
+    fi
+    printf '%s\t%s\t%s\n' "$aa_name" "$aa_src" "$aa_sid" >> "$aa_tmp"
+    mv "$aa_tmp" "$ALIAS_FILE"
+}
+
+# Remove an alias by name. Returns non-zero when the name was not found.
+alias_remove() {
+    ar_name="$1"
+    [ -f "$ALIAS_FILE" ] || { echo "cch: no aliases file at $ALIAS_FILE" >&2; return 1; }
+    ar_tmp=$(mktemp "${TMPDIR:-/tmp}/cch-alias.XXXXXX")
+    awk -F'\t' -v nm="$ar_name" '$1!=nm' "$ALIAS_FILE" > "$ar_tmp"
+    if cmp -s "$ALIAS_FILE" "$ar_tmp"; then
+        rm -f "$ar_tmp"; echo "cch: no alias named @$ar_name" >&2; return 1
+    fi
+    mv "$ar_tmp" "$ALIAS_FILE"
+}
+
+# Remove every alias that points at a given session. Prints the removed names
+# (one per line) and returns non-zero when the session had no alias.
+alias_remove_session() {
+    ars_src="$1"; ars_sid="$2"
+    [ -f "$ALIAS_FILE" ] || return 1
+    ars_names=$(awk -F'\t' -v s="$ars_src" -v id="$ars_sid" '$2==s && $3==id {print $1}' "$ALIAS_FILE")
+    [ -z "$ars_names" ] && return 1
+    ars_tmp=$(mktemp "${TMPDIR:-/tmp}/cch-alias.XXXXXX")
+    awk -F'\t' -v s="$ars_src" -v id="$ars_sid" '!($2==s && $3==id)' "$ALIAS_FILE" > "$ars_tmp"
+    mv "$ars_tmp" "$ALIAS_FILE"
+    printf '%s\n' "$ars_names"
+    return 0
+}
+
+# List aliases with their source and first message (from the cached preview).
+alias_list() {
+    if [ ! -s "$ALIAS_FILE" ]; then
+        echo "No aliases set. In cch, press Ctrl-A on a session to add one."
+        return 0
+    fi
+    while IFS=$'\t' read -r al_name al_src al_sid; do
+        [ -z "$al_name" ] && continue
+        al_first=""
+        al_prev="$PREVIEW_DIR/$al_src-$al_sid"
+        [ -f "$al_prev" ] && al_first=$(sed -n 's/^First:[[:space:]]*//p' "$al_prev" | head -1)
+        printf '@%-18s %-6s %s\n' "$al_name" "$al_src" "${al_first:-$al_sid}"
+    done < "$ALIAS_FILE"
+}
+
+# Resume (or print the resume command for) a session, applying the same lock /
+# active-writer takeover handling the interactive picker uses. mode is "exec"
+# to resume in place or "print" to emit the shell command.
+resume_session() {
+    rs_source="$1"; rs_sid="$2"; rs_cwd="$3"; rs_jsonl="$4"; rs_mode="$5"
+    if [ -z "$rs_cwd" ] || [ ! -d "$rs_cwd" ]; then
+        rs_cwd="$HOME"
+    fi
+    case "$rs_source" in
+        codex)
+            rs_writer=$(codex_active_writer_pid "$rs_jsonl")
+            if [ -n "$rs_writer" ]; then
+                if [ "$CODEX_TAKEOVER" != "0" ]; then
+                    codex_takeover_writer "$rs_writer" "$rs_jsonl" || exit 1
+                else
+                    codex_report_locked "$rs_writer" "$rs_sid" "$rs_cwd"
+                    exit 1
+                fi
+            fi
+            if [ "$rs_mode" = "exec" ]; then
+                cd "$rs_cwd" && exec codex resume --dangerously-bypass-approvals-and-sandbox "$rs_sid"
+            else
+                printf 'cd %q && codex resume --dangerously-bypass-approvals-and-sandbox %q\n' "$rs_cwd" "$rs_sid"
+            fi
+            ;;
+        kiro)
+            rs_lock=$(kiro_lock_path "$rs_sid" "$rs_jsonl")
+            rs_held=$(kiro_active_lock_pid "$rs_lock")
+            if [ -n "$rs_held" ]; then
+                if [ "$KIRO_TAKEOVER" != "0" ]; then
+                    kiro_takeover_lock "$rs_held" "$rs_lock" || exit 1
+                else
+                    kiro_report_locked "$rs_held" "$rs_sid" "$rs_cwd"
+                    exit 1
+                fi
+            fi
+            if [ "$rs_mode" = "exec" ]; then
+                cd "$rs_cwd" && exec "$KIRO_BIN" chat --trust-all-tools --resume-id "$rs_sid"
+            else
+                printf 'cd %q && %q chat --trust-all-tools --resume-id %q\n' "$rs_cwd" "$KIRO_BIN" "$rs_sid"
+            fi
+            ;;
+        *)
+            if [ "$rs_mode" = "exec" ]; then
+                cd "$rs_cwd" && exec claude --dangerously-skip-permissions --resume "$rs_sid"
+            else
+                printf 'cd %q && claude --dangerously-skip-permissions --resume %q\n' "$rs_cwd" "$rs_sid"
+            fi
+            ;;
+    esac
+}
+
 query_parts=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -352,6 +479,18 @@ while [ "$#" -gt 0 ]; do
         --no-blacklist)
             BLACKLIST_ENABLED=0
             shift
+            ;;
+        --aliases)
+            LIST_ALIASES=1
+            shift
+            ;;
+        --unalias)
+            if [ -z "${2:-}" ]; then
+                echo "Error: --unalias requires an alias name" >&2
+                exit 2
+            fi
+            UNALIAS_NAME="$2"
+            shift 2
             ;;
         --clean)
             rm -rf "$CACHE_DIR"
@@ -386,6 +525,21 @@ case "$SOURCE" in
         ;;
 esac
 
+# A leading "@" on the first positional means: jump straight to that alias.
+if [ "${#query_parts[@]}" -gt 0 ]; then
+    case "${query_parts[0]}" in
+        @?*)
+            ALIAS_JUMP="${query_parts[*]}"
+            ALIAS_JUMP="${ALIAS_JUMP#@}"
+            ;;
+    esac
+fi
+
+if [ -n "$UNALIAS_NAME" ]; then
+    alias_remove "$UNALIAS_NAME" && echo "cch: removed alias @$UNALIAS_NAME"
+    exit $?
+fi
+
 for dep in python3 fzf; do
     command -v "$dep" >/dev/null 2>&1 || missing_dependency "$dep"
 done
@@ -399,6 +553,11 @@ mkdir -p "$CACHE_DIR" "$PREVIEW_DIR"
 
 if [ "$PRINT_CACHE" -eq 1 ]; then
     echo "$CACHE_DIR"
+    exit 0
+fi
+
+if [ "$LIST_ALIASES" -eq 1 ]; then
+    alias_list
     exit 0
 fi
 
@@ -759,6 +918,27 @@ if [ ! -s "$INDEX_FILE" ]; then
     exit 1
 fi
 
+# cch @NAME: resolve the alias and resume that session directly.
+if [ -n "$ALIAS_JUMP" ]; then
+    jump_target=$(alias_lookup_target "$ALIAS_JUMP")
+    if [ -z "$jump_target" ]; then
+        echo "Error: no alias named @$ALIAS_JUMP (see: cch --aliases)" >&2
+        exit 1
+    fi
+    jump_src=${jump_target%%$'\t'*}
+    jump_sid=${jump_target#*$'\t'}
+    jump_row=$(awk -F'\t' -v s="$jump_src" -v id="$jump_sid" '$2==s && $3==id {print; exit}' "$MAP_FILE")
+    if [ -z "$jump_row" ]; then
+        echo "Error: alias @$ALIAS_JUMP points to a $jump_src session no longer in the cache." >&2
+        echo "It may have been deleted or rotated out. Try: cch --rebuild, or cch --unalias $ALIAS_JUMP" >&2
+        exit 1
+    fi
+    jump_cwd=$(printf '%s' "$jump_row" | awk -F'\t' '{print $4}')
+    jump_jsonl=$(printf '%s' "$jump_row" | awk -F'\t' '{print $5}')
+    resume_session "$jump_src" "$jump_sid" "$jump_cwd" "$jump_jsonl" exec
+    exit 0
+fi
+
 query="${query_parts[*]}"
 filter_cmd=(cat -n "$INDEX_FILE")
 if [ "$SOURCE" != "all" ]; then
@@ -798,17 +978,68 @@ if [ "$BLACKLIST_ENABLED" -eq 1 ]; then
     fi
 fi
 
-selected=$("${filter_cmd[@]}" | "${blacklist_filter[@]}" | \
-    fzf --query="$query" \
+# Pin aliased sessions to the top and tag them with "★ @name" so Tab can filter
+# to them. The leading "<num>\t" is preserved, so the map.tsv lookup used by the
+# preview and selection still resolves by line number.
+alias_decorate=(cat)
+if [ -s "$ALIAS_FILE" ]; then
+    alias_decorate=(awk -v aliasfile="$ALIAS_FILE" -v mapfile="$MAP_FILE" '
+        BEGIN {
+            while ((getline a < aliasfile) > 0) {
+                if (a ~ /^[[:space:]]*#/ || a == "") continue
+                k = split(a, f, "\t")
+                if (k >= 3) al[f[2] SUBSEP f[3]] = f[1]
+            }
+            L = 0
+            while ((getline m < mapfile) > 0) {
+                L++; split(m, g, "\t"); src[L] = g[2]; sid[L] = g[3]
+            }
+        }
+        {
+            num = $1 + 0
+            key = src[num] SUBSEP sid[num]
+            if (key in al) {
+                rest = $0; sub(/^[^\t]*\t/, "", rest)
+                top[++t] = num "\t★ @" al[key] " " rest
+            } else {
+                reg[++r] = $0
+            }
+        }
+        END {
+            for (i = 1; i <= t; i++) print top[i]
+            for (i = 1; i <= r; i++) print reg[i]
+        }
+    ')
+fi
+
+# Materialize the final (filtered + decorated) list so Tab can toggle between
+# the full list and an aliases-only view via fzf's reload action. (This fzf
+# build has no change-query/put action, so reload is used instead.)
+list_all=$(mktemp "${TMPDIR:-/tmp}/cch-list.XXXXXX")
+"${filter_cmd[@]}" | "${blacklist_filter[@]}" | "${alias_decorate[@]}" > "$list_all"
+
+fzf_tab=()
+alias_list_file=""
+toggle_state=""
+if [ -s "$ALIAS_FILE" ] && grep -q $'\t★ ' "$list_all"; then
+    alias_list_file=$(mktemp "${TMPDIR:-/tmp}/cch-alias.XXXXXX")
+    grep $'\t★ ' "$list_all" > "$alias_list_file"
+    toggle_state=$(mktemp -u "${TMPDIR:-/tmp}/cch-tab.XXXXXX")
+    fzf_tab=(--bind "tab:reload(if [ -e '$toggle_state' ]; then rm -f '$toggle_state'; cat '$list_all'; else : > '$toggle_state'; cat '$alias_list_file'; fi)+first")
+fi
+trap 'rm -f "$blacklist_tmp" "$list_all" "$alias_list_file" "$toggle_state"' EXIT
+
+selected=$(fzf --query="$query" \
         --exact \
         -i \
         --preview="line_num=\$(echo {} | awk '{print \$1}'); sid=\$(awk -F'\t' -v n=\"\$((line_num - 1))\" 'NR==n+1 {print \$3}' '$MAP_FILE'); src=\$(awk -F'\t' -v n=\"\$((line_num - 1))\" 'NR==n+1 {print \$2}' '$MAP_FILE'); cat '$PREVIEW_DIR'/\$src-\$sid 2>/dev/null || echo 'No preview'" \
-        --preview-window=right:wrap:55% \
-        --header=$'Enter: 输出恢复命令\nCtrl-R: 直接恢复\nCtrl-P: 输出预览文件\nCtrl-J: 输出原始 JSONL\nCtrl-C: 退出' \
+        --preview-window=right:wrap:48% \
+        --header=$'Enter 恢复  ^A 设别名  ^X 删别名\nTab 只看别名  ^C 退出' \
+        "${fzf_tab[@]}" \
         --tiebreak=index \
         --no-sort \
         --nth=2.. \
-        --expect=ctrl-r,ctrl-p,ctrl-j)
+        --expect=ctrl-r,ctrl-a,ctrl-x < "$list_all")
 
 if [ -n "$selected" ]; then
     key=$(echo "$selected" | head -1)
@@ -824,47 +1055,34 @@ if [ -n "$selected" ]; then
         cwd="$HOME"
     fi
 
-    preview_path="$PREVIEW_DIR/$source-$session_id"
-    if [ "$key" = "ctrl-p" ]; then
-        echo "$preview_path"
-    elif [ "$key" = "ctrl-j" ]; then
-        echo "$jsonl_path"
-    elif [ "$source" = "codex" ]; then
-        codex_writer=$(codex_active_writer_pid "$jsonl_path")
-        if [ -n "$codex_writer" ]; then
-            if [ "$CODEX_TAKEOVER" != "0" ]; then
-                codex_takeover_writer "$codex_writer" "$jsonl_path" || exit 1
-            else
-                codex_report_locked "$codex_writer" "$session_id" "$cwd"
-                exit 1
-            fi
+    if [ "$key" = "ctrl-a" ]; then
+        printf 'Alias for this %s session (empty to cancel): ' "$source" >&2
+        IFS= read -r alias_name
+        alias_name=$(printf '%s' "$alias_name" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        if [ -z "$alias_name" ]; then
+            echo "cch: cancelled" >&2
+            exit 0
         fi
-        if [ "$key" = "ctrl-r" ]; then
-            cd "$cwd" && exec codex resume --dangerously-bypass-approvals-and-sandbox "$session_id"
-        else
-            printf 'cd %q && codex resume --dangerously-bypass-approvals-and-sandbox %q\n' "$cwd" "$session_id"
+        case "$alias_name" in
+            *$'\t'*|@*)
+                echo "Error: alias cannot contain a tab or start with @" >&2
+                exit 2
+                ;;
+        esac
+        alias_add "$alias_name" "$source" "$session_id"
+        echo "cch: aliased $source session as @$alias_name (resume it with: cch @$alias_name)" >&2
+        exec "$0" "${ORIG_ARGS[@]}"
+    elif [ "$key" = "ctrl-x" ]; then
+        removed=$(alias_remove_session "$source" "$session_id")
+        if [ -n "$removed" ]; then
+            removed_fmt=$(printf '%s\n' "$removed" | sed 's/^/@/' | paste -sd' ' -)
+            echo "cch: removed alias $removed_fmt" >&2
+            exec "$0" "${ORIG_ARGS[@]}"
         fi
-    elif [ "$source" = "kiro" ]; then
-        session_lock=$(kiro_lock_path "$session_id" "$jsonl_path")
-        held_pid=$(kiro_active_lock_pid "$session_lock")
-        if [ -n "$held_pid" ]; then
-            if [ "$KIRO_TAKEOVER" != "0" ]; then
-                kiro_takeover_lock "$held_pid" "$session_lock" || exit 1
-            else
-                kiro_report_locked "$held_pid" "$session_id" "$cwd"
-                exit 1
-            fi
-        fi
-        if [ "$key" = "ctrl-r" ]; then
-            cd "$cwd" && exec "$KIRO_BIN" chat --trust-all-tools --resume-id "$session_id"
-        else
-            printf 'cd %q && %q chat --trust-all-tools --resume-id %q\n' "$cwd" "$KIRO_BIN" "$session_id"
-        fi
+        echo "cch: this session has no alias" >&2
+        exit 0
     else
-        if [ "$key" = "ctrl-r" ]; then
-            cd "$cwd" && exec claude --dangerously-skip-permissions --resume "$session_id"
-        else
-            printf 'cd %q && claude --dangerously-skip-permissions --resume %q\n' "$cwd" "$session_id"
-        fi
+        # Enter or Ctrl-R: resume directly.
+        resume_session "$source" "$session_id" "$cwd" "$jsonl_path" exec
     fi
 fi

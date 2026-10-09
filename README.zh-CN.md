@@ -3,7 +3,7 @@
 [English](README.md)
 
 `cch` 是一个本地对话历史搜索工具，支持搜索 Claude Code、Codex CLI 和 Kiro CLI 的历史会话。
-它会从本机 JSONL 会话文件中生成轻量缓存，通过 `fzf` 提供模糊搜索、会话预览，并可以输出或直接执行对应的恢复命令。
+它会从本机 JSONL 会话文件中生成轻量缓存，通过 `fzf` 提供模糊搜索、会话预览，并可直接恢复选中的会话。
 
 ## 功能特性
 
@@ -12,10 +12,10 @@
 - 搜索 Kiro CLI 历史记录，默认来源为 `~/.kiro/sessions`。
 - 通过 `--source claude`、`--source codex`、`--source kiro` 或 `--source all` 按来源过滤。
 - 在 `fzf` 右侧窗口预览命中的会话内容。
-- 使用 `Ctrl-R` 直接恢复选中的会话。
+- 使用 `Enter` 或 `Ctrl-R` 直接恢复选中的会话。
 - 恢复 Kiro / Codex 会话前检测占用，若仍被其他进程打开则自动关闭占用进程并接管，而不是卡在初始化或报错。
-- 使用 `Ctrl-P` 输出预览文件路径，使用 `Ctrl-J` 输出原始 JSONL 文件路径。
 - 按黑名单关键词隐藏无关会话（例如子代理提示词自动生成的会话，只匹配会话首条消息）。
+- 给常用会话设置别名，用 `cch @name` 直接恢复，或在列表里按 Tab 快速调出。
 - 支持强制重建缓存或清理缓存后重建。
 
 ## 依赖
@@ -72,6 +72,9 @@ cch -s kiro keyword         # 只搜索 Kiro 会话
 cch --rebuild               # 强制重建缓存
 cch --clean                 # 清理缓存并重建
 cch --cache                 # 输出缓存目录
+cch @work                   # 直接恢复别名为 work 的会话
+cch --aliases               # 列出已保存的别名
+cch --unalias work          # 删除别名 work
 cch --no-takeover           # 会话被占用时直接报错，不关闭占用进程（Kiro/Codex）
 cch --no-blacklist          # 忽略黑名单，显示全部会话
 ```
@@ -124,12 +127,26 @@ Post-Analysis Review Agent
 过滤发生在展示阶段，因此修改黑名单后无需重建缓存，下次运行即生效。加
 `--no-blacklist` 可在单次运行中显示全部会话。
 
+## 别名
+
+给常回去的会话打个标签，下次直接跳回去。
+
+- 在列表里对某个会话按 `Ctrl-A`，输入一个名字即可设为别名。
+- 用 `cch @name` 直接恢复该别名会话（不进列表）。
+- 对某个会话按 `Ctrl-X` 可取消它的别名。
+- 有别名的会话会置顶，并标记为 `★ @name`。按 `Tab` 在"全部"和"仅别名"之间切换。
+- `cch --aliases` 列出所有别名；`cch --unalias NAME` 删除某个别名。
+
+别名保存在 `~/.config/cch/aliases`（可用 `CCH_ALIAS_FILE` 覆盖），格式为
+`名字<TAB>来源<TAB>session_id`，纯文本可手动编辑。若别名指向的会话已不在缓存里，
+跳转时会给出提示。
+
 ## 快捷键
 
-- `Enter`：输出恢复会话的命令。
-- `Ctrl-R`：直接恢复选中的会话。
-- `Ctrl-P`：输出生成的预览文件路径。
-- `Ctrl-J`：输出原始 JSONL 会话文件路径。
+- `Enter` / `Ctrl-R`：直接恢复选中的会话。
+- `Ctrl-A`：给选中的会话设置别名（提示输入名字）。
+- `Ctrl-X`：取消选中会话的别名。
+- `Tab`：切换"仅别名"视图。
 
 ## 环境变量
 
@@ -143,6 +160,7 @@ Post-Analysis Review Agent
 - `CCH_CODEX_TAKEOVER`：设为 `0` 时不关闭占用的 Codex 进程、直接报错，等价于 `--no-takeover`。
 - `CCH_BLACKLIST`：换行分隔的关键词；首条消息命中任一关键词的会话会被隐藏。
 - `CCH_BLACKLIST_FILE`：黑名单文件路径，默认 `~/.config/cch/blacklist`。
+- `CCH_ALIAS_FILE`：别名文件路径，默认 `~/.config/cch/aliases`。
 
 ## 缓存说明
 

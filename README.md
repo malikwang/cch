@@ -3,7 +3,7 @@
 [中文文档](README.zh-CN.md)
 
 `cch` is a local conversation history search tool for Claude Code, Codex CLI, and Kiro CLI.
-It builds a lightweight cache from local JSONL session files, lets you fuzzy-search with `fzf`, previews matching conversations, and outputs or directly runs the correct resume command.
+It builds a lightweight cache from local JSONL session files, lets you fuzzy-search with `fzf`, previews matching conversations, and resumes the selected one directly.
 
 ## Features
 
@@ -12,10 +12,10 @@ It builds a lightweight cache from local JSONL session files, lets you fuzzy-sea
 - Search Kiro CLI history from `~/.kiro/sessions`.
 - Filter by source with `--source claude`, `--source codex`, `--source kiro`, or `--source all`.
 - Preview selected conversations in `fzf`.
-- Resume directly with `Ctrl-R`.
+- Resume directly with `Enter` or `Ctrl-R`.
 - Detect Kiro and Codex sessions that are still open in another process and close the holder so the resume works instead of hanging.
-- Print preview or raw JSONL paths with `Ctrl-P` and `Ctrl-J`.
 - Hide noisy sessions (e.g. sub-agent prompts) whose first message matches blacklist keywords.
+- Alias a few sessions and jump straight to them with `cch @name`, or surface them with Tab.
 - Rebuild or clean the cache when needed.
 
 ## Requirements
@@ -72,6 +72,9 @@ cch -s kiro keyword         # search Kiro conversations only
 cch --rebuild               # force rebuild cache
 cch --clean                 # remove cache and rebuild
 cch --cache                 # print cache directory
+cch @work                   # resume the session aliased "work" directly
+cch --aliases               # list saved aliases
+cch --unalias work          # remove the "work" alias
 cch --no-takeover           # refuse instead of closing a locked Kiro/Codex session
 cch --no-blacklist          # show all sessions, ignoring blacklist keywords
 ```
@@ -134,12 +137,28 @@ Filtering happens at display time, so editing the blacklist takes effect on the
 next run without rebuilding the cache. Pass `--no-blacklist` to show everything
 for a single run.
 
+## Aliases
+
+Tag the sessions you return to often and jump straight back to them.
+
+- In the picker, press `Ctrl-A` on a session and type a name to alias it.
+- Resume an aliased session directly with `cch @name` (no picker).
+- Press `Ctrl-X` on a session to remove its alias.
+- Aliased sessions are pinned to the top of the list and marked `★ @name`.
+  Press `Tab` to toggle between the full list and an aliases-only view.
+- `cch --aliases` lists saved aliases; `cch --unalias NAME` removes one.
+
+Aliases are stored in `~/.config/cch/aliases` (override with `CCH_ALIAS_FILE`)
+as `name<TAB>source<TAB>session_id`. The file is plain text, so you can edit it
+by hand. An alias that points at a session no longer in the cache is reported
+when you try to jump to it.
+
 ## Key Bindings
 
-- `Enter`: print the resume command.
-- `Ctrl-R`: directly resume the selected conversation.
-- `Ctrl-P`: print the generated preview file path.
-- `Ctrl-J`: print the raw JSONL session file path.
+- `Enter` / `Ctrl-R`: directly resume the selected conversation.
+- `Ctrl-A`: alias the selected session (prompts for a name).
+- `Ctrl-X`: remove the selected session's alias.
+- `Tab`: toggle the aliases-only view.
 
 ## Environment Variables
 
@@ -153,6 +172,7 @@ for a single run.
 - `CCH_CODEX_TAKEOVER`: set to `0` to refuse instead of closing a locked Codex session, same as `--no-takeover`.
 - `CCH_BLACKLIST`: newline-separated keywords; any session whose first message contains one is hidden.
 - `CCH_BLACKLIST_FILE`: blacklist file path, default `~/.config/cch/blacklist`.
+- `CCH_ALIAS_FILE`: alias file path, default `~/.config/cch/aliases`.
 
 ## Cache
 
