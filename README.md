@@ -14,7 +14,7 @@ It builds a lightweight cache from local JSONL session files, lets you fuzzy-sea
 - Preview selected conversations in `fzf`.
 - Resume directly with `Enter` or `Ctrl-R`.
 - Detect Kiro and Codex sessions that are still open in another process and close the holder so the resume works instead of hanging.
-- Hide noisy sessions (e.g. sub-agent prompts) whose first message matches blacklist keywords.
+- Exclude explicitly marked subagent sessions and hide noisy remaining sessions with first-message keyword and repeated-prefix filters.
 - Alias a few sessions and jump straight to them with `cch @name`, or surface them with Tab.
 - Rebuild or clean the cache when needed.
 
@@ -112,8 +112,15 @@ and print the holder instead. Detection is skipped when neither `lsof` nor
 ## Blacklist
 
 Automated runs (sub-agent review prompts, one-off JSON instructions, etc.) leave
-behind sessions you rarely want to resume. `cch` can hide any session whose
-indexed content contains a blacklist keyword.
+behind sessions you rarely want to resume. `cch` removes sessions carrying an
+explicit subagent marker while it builds the index, then hides noisy remaining
+sessions with manual keyword and repeated-prefix filters at display time.
+
+Claude subagents are detected from their `subagents/` path or `isSidechain`
+metadata. Codex child threads are detected from `parent_thread_id`; Kiro child
+sessions are detected from `parent_session_id`. Kiro's `session_created_reason`
+is deliberately not used because Kiro writes `subagent` for ordinary sessions
+too.
 
 Keywords come from two places, merged together:
 
@@ -134,8 +141,12 @@ Post-Analysis Review Agent
 ```
 
 Filtering happens at display time, so editing the blacklist takes effect on the
-next run without rebuilding the cache. Pass `--no-blacklist` to show everything
-for a single run.
+next run without rebuilding the cache. The repeated-prefix filter also examines
+the normalized first message: by default, any 64-character prefix occurring in
+at least three remaining sessions is hidden. Set `CCH_DYNAMIC_PREFIX_LENGTH=0`
+to disable it, or tune the length and threshold with the corresponding
+variables below. Pass `--no-blacklist` to bypass both keyword and repeated-prefix
+filters for one run.
 
 ## Aliases
 
@@ -172,6 +183,8 @@ when you try to jump to it.
 - `CCH_CODEX_TAKEOVER`: set to `0` to refuse instead of closing a locked Codex session, same as `--no-takeover`.
 - `CCH_BLACKLIST`: newline-separated keywords; any session whose first message contains one is hidden.
 - `CCH_BLACKLIST_FILE`: blacklist file path, default `~/.config/cch/blacklist`.
+- `CCH_DYNAMIC_PREFIX_LENGTH`: normalized first-message prefix length for automatic repeated-prefix filtering, default `64`; set to `0` to disable it.
+- `CCH_DYNAMIC_PREFIX_THRESHOLD`: number of sessions sharing that prefix before automatic filtering, default `3`.
 - `CCH_ALIAS_FILE`: alias file path, default `~/.config/cch/aliases`.
 
 ## Cache

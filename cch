@@ -16,7 +16,7 @@ INDEX_FILE="$CACHE_DIR/index.lines"
 PREVIEW_DIR="$CACHE_DIR/previews"
 MAP_FILE="$CACHE_DIR/map.tsv"
 VERSION_FILE="$CACHE_DIR/version"
-CACHE_VERSION="3"
+CACHE_VERSION="5"
 SOURCE="${CCH_SOURCE:-all}"
 FORCE_REBUILD=0
 PRINT_CACHE=0
@@ -24,6 +24,8 @@ KIRO_TAKEOVER="${CCH_KIRO_TAKEOVER:-1}"
 CODEX_TAKEOVER="${CCH_CODEX_TAKEOVER:-1}"
 BLACKLIST_FILE="${CCH_BLACKLIST_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cch/blacklist}"
 BLACKLIST_ENABLED=1
+DYNAMIC_PREFIX_LENGTH="${CCH_DYNAMIC_PREFIX_LENGTH:-64}"
+DYNAMIC_PREFIX_THRESHOLD="${CCH_DYNAMIC_PREFIX_THRESHOLD:-3}"
 ALIAS_FILE="${CCH_ALIAS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/cch/aliases}"
 LIST_ALIASES=0
 UNALIAS_NAME=""
@@ -41,7 +43,7 @@ Options:
   -s, --source SOURCE   Source to search: all, claude, codex, kiro (default: all)
   -r, --rebuild         Force rebuild cache before searching
       --no-takeover     Do not close the process holding a locked Kiro/Codex session
-      --no-blacklist    Do not filter sessions matching blacklist keywords
+      --no-blacklist    Do not apply keyword or repeated-prefix blacklist filters
       --aliases         List saved session aliases and exit
       --unalias NAME    Remove the alias NAME and exit
       --clean           Remove cch cache and rebuild
@@ -65,6 +67,8 @@ Environment:
   CCH_CODEX_TAKEOVER Set to 0 to refuse instead of closing a locked Codex session
   CCH_BLACKLIST      Newline-separated keywords; sessions whose first message contains any are hidden
   CCH_BLACKLIST_FILE Blacklist file path (default: ~/.config/cch/blacklist)
+  CCH_DYNAMIC_PREFIX_LENGTH    Repeated-prefix length in characters (default: 64; set 0 to disable)
+  CCH_DYNAMIC_PREFIX_THRESHOLD Sessions sharing a prefix before it is hidden (default: 3)
   CCH_ALIAS_FILE     Alias file path (default: ~/.config/cch/aliases)
 USAGE
 }
@@ -104,6 +108,46 @@ blacklist_patterns() {
             printf '%s\n' "$CCH_BLACKLIST"
         fi
     } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^#/d; /^$/d'
+}
+
+# Filter lines whose normalized first-message prefix occurs at least threshold
+# times in the current candidate list. Python is used here instead of awk so
+# prefix_len is a Unicode character count rather than a UTF-8 byte count.
+# The line number before the tab is preserved for map.tsv lookup.
+dynamic_repeated_prefix_filter() {
+    python3 -c '
+import re
+import sys
+
+prefix_len = int(sys.argv[1])
+threshold = int(sys.argv[2])
+lines = list(sys.stdin)
+entries = []
+counts = {}
+
+for line in lines:
+    display = line.rstrip("\n")
+    _, separator, rest = display.partition("\t")
+    if not separator:
+        entries.append((line, None))
+        continue
+    first = rest.split(" | ", 1)[0]
+    first = re.sub(r"^\[[^]]+\]\s+\[[^]]+\]\s*", "", first)
+    normalized = re.sub(r"\s+", " ", first).strip()
+    if len(normalized) < prefix_len:
+        entries.append((line, None))
+        continue
+    prefix = normalized.casefold()[:prefix_len]
+    if not any(char.isalnum() for char in prefix):
+        entries.append((line, None))
+        continue
+    counts[prefix] = counts.get(prefix, 0) + 1
+    entries.append((line, prefix))
+
+for line, prefix in entries:
+    if prefix is None or counts[prefix] < threshold:
+        sys.stdout.write(line)
+' "$1" "$2"
 }
 
 # Path of the lock file kiro-cli writes next to a session while it is open.
@@ -525,6 +569,19 @@ case "$SOURCE" in
         ;;
 esac
 
+case "$DYNAMIC_PREFIX_LENGTH" in
+    ''|*[!0-9]*)
+        echo "Error: CCH_DYNAMIC_PREFIX_LENGTH must be a non-negative integer" >&2
+        exit 2
+        ;;
+esac
+case "$DYNAMIC_PREFIX_THRESHOLD" in
+    ''|*[!0-9]*|0|1)
+        echo "Error: CCH_DYNAMIC_PREFIX_THRESHOLD must be an integer of at least 2" >&2
+        exit 2
+        ;;
+esac
+
 # A leading "@" on the first positional means: jump straight to that alias.
 if [ "${#query_parts[@]}" -gt 0 ]; then
     case "${query_parts[0]}" in
@@ -699,18 +756,49 @@ def read_cached_session(source, session_id, mtime, path):
 
 
 def write_cached_session(source, session_id, cwd, path, date_str, first_user_msg, messages, search_keywords):
+    def compact_preview(text, limit):
+        text = one_line(text)
+        if len(text) > limit:
+            return text[:limit - 1].rstrip() + '…'
+        return text
+
+    users = [msg for role, msg in messages if role == 'user']
+    assistants = [msg for role, msg in messages if role == 'assistant']
+    recent_users = users[-2:]
+    if recent_users and one_line(recent_users[0], 120) == first_user_msg:
+        recent_users = recent_users[1:]
+    meaningful_assistants = [
+        msg for msg in assistants
+        if not msg.lstrip().startswith('Response was interrupted')
+    ]
+    recent_assistants = meaningful_assistants[-2:]
+    project = Path(cwd.rstrip(os.sep)).name if cwd else ''
+    if not project:
+        project = cwd or '(unknown)'
+
     name = cache_name(source, session_id)
     preview_path = os.path.join(preview_dir, name)
     with open(preview_path, 'w', encoding='utf-8') as preview:
-        preview.write(f'Source:  {source}\n')
+        preview.write(f'{source.upper()}  ·  {date_str}\n')
+        preview.write(f'Project: {project}\n')
+        preview.write(f'Activity: {len(users)} user · {len(assistants)} AI messages\n')
+        preview.write('\n' + '─' * 50 + '\n')
+        preview.write('\nINITIAL REQUEST\n')
+        preview.write(compact_preview(first_user_msg, 500) + '\n')
+
+        if recent_users:
+            preview.write('\nRECENT USER CONTEXT\n')
+            for message in recent_users:
+                preview.write('• ' + compact_preview(message, 400) + '\n')
+
+        if recent_assistants:
+            preview.write('\nLATEST AI CONTEXT\n')
+            for message in recent_assistants:
+                preview.write('• ' + compact_preview(message, 550) + '\n')
+
+        preview.write('\n' + '─' * 50 + '\n')
         preview.write(f'Session: {session_id}\n')
-        preview.write(f'CWD:     {cwd}\n')
-        preview.write(f'File:    {path}\n')
-        preview.write(f'Date:    {date_str}\n')
-        preview.write(f'First:   {first_user_msg}\n')
-        preview.write(f"\n{'─' * 50}\n\n")
-        for role, msg in messages[:30]:
-            preview.write(f'{role}: {one_line(msg, 300)}\n\n')
+        preview.write(f'JSONL:   {os.path.basename(path)}\n')
     with open(preview_path + '.search', 'w', encoding='utf-8') as search:
         search.write(search_keywords)
     with open(preview_path + '.cwd', 'w', encoding='utf-8') as cwd_file:
@@ -834,11 +922,60 @@ def iter_paths(source, root):
         return []
     return glob.glob(os.path.join(root, '**', '*.jsonl'), recursive=True)
 
+
+def is_explicit_subagent(source, path):
+    """Return True only for a CLI's explicit subagent/thread metadata.
+
+    Claude records subagents below a dedicated directory and marks their records
+    isSidechain=true. Codex subagent threads carry parent_thread_id in
+    session_meta. Kiro writes a sidecar .json for every session, but its
+    session_created_reason is unreliable here (nearly every session says
+    'subagent'), so only an actual parent_session_id is used.
+    """
+    if source == 'claude':
+        if 'subagents' in Path(path).parts:
+            return True
+        try:
+            with open(path, 'r', encoding='utf-8', errors='ignore') as handle:
+                for line in handle:
+                    try:
+                        if json.loads(line).get('isSidechain') is True:
+                            return True
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            pass
+    elif source == 'codex':
+        try:
+            with open(path, 'r', encoding='utf-8', errors='ignore') as handle:
+                for line in handle:
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get('type') != 'session_meta':
+                        continue
+                    payload = obj.get('payload') or {}
+                    return bool(payload.get('parent_thread_id') or payload.get('parentThreadId'))
+        except OSError:
+            pass
+    elif source == 'kiro':
+        meta_path = os.path.splitext(path)[0] + '.json'
+        try:
+            with open(meta_path, 'r', encoding='utf-8', errors='ignore') as handle:
+                meta = json.load(handle)
+            return bool(meta.get('parent_session_id') or meta.get('parentSessionId'))
+        except (OSError, ValueError, AttributeError):
+            pass
+    return False
+
+
 existing = load_existing()
 sessions = []
 seen_keys = set()
 updated = 0
 reused = 0
+skipped_subagents = {'claude': 0, 'codex': 0, 'kiro': 0}
 
 for source, root, parser in (
     ('claude', claude_dir, parse_claude),
@@ -847,6 +984,9 @@ for source, root, parser in (
 ):
     for jsonl_path in iter_paths(source, root):
         try:
+            if is_explicit_subagent(source, jsonl_path):
+                skipped_subagents[source] += 1
+                continue
             mtime = os.path.getmtime(jsonl_path)
             guessed_id = Path(jsonl_path).stem
             cache_key = (source, jsonl_path)
@@ -909,7 +1049,11 @@ with open(index_file, 'w', encoding='utf-8') as index, \
 with open(version_file, 'w', encoding='utf-8') as version:
     version.write(cache_version)
 
-sys.stderr.write(f'Indexed {len(sessions)} sessions (updated: {updated}, reused: {reused})\n')
+sys.stderr.write(
+    f'Indexed {len(sessions)} sessions (updated: {updated}, reused: {reused}, '
+    f'skipped explicit subagents: {sum(skipped_subagents.values())} '
+    f'[claude={skipped_subagents["claude"]}, codex={skipped_subagents["codex"]}, kiro={skipped_subagents["kiro"]}])\n'
+)
 PYTHON
 fi
 
@@ -978,6 +1122,14 @@ if [ "$BLACKLIST_ENABLED" -eq 1 ]; then
     fi
 fi
 
+# Hide repeated automated prompts that have no explicit blacklist entry. This is
+# display-time only: it sees the sessions left after static filtering and never
+# changes cache files or the user's blacklist file. --no-blacklist disables it.
+dynamic_prefix_filter=(cat)
+if [ "$BLACKLIST_ENABLED" -eq 1 ] && [ "$DYNAMIC_PREFIX_LENGTH" -gt 0 ]; then
+    dynamic_prefix_filter=(dynamic_repeated_prefix_filter "$DYNAMIC_PREFIX_LENGTH" "$DYNAMIC_PREFIX_THRESHOLD")
+fi
+
 # Pin aliased sessions to the top and tag them with "★ @name" so Tab can filter
 # to them. The leading "<num>\t" is preserved, so the map.tsv lookup used by the
 # preview and selection still resolves by line number.
@@ -1016,7 +1168,7 @@ fi
 # the full list and an aliases-only view via fzf's reload action. (This fzf
 # build has no change-query/put action, so reload is used instead.)
 list_all=$(mktemp "${TMPDIR:-/tmp}/cch-list.XXXXXX")
-"${filter_cmd[@]}" | "${blacklist_filter[@]}" | "${alias_decorate[@]}" > "$list_all"
+"${filter_cmd[@]}" | "${blacklist_filter[@]}" | "${dynamic_prefix_filter[@]}" | "${alias_decorate[@]}" > "$list_all"
 
 fzf_tab=()
 alias_list_file=""

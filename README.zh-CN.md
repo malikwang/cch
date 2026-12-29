@@ -14,7 +14,7 @@
 - 在 `fzf` 右侧窗口预览命中的会话内容。
 - 使用 `Enter` 或 `Ctrl-R` 直接恢复选中的会话。
 - 恢复 Kiro / Codex 会话前检测占用，若仍被其他进程打开则自动关闭占用进程并接管，而不是卡在初始化或报错。
-- 按黑名单关键词隐藏无关会话（例如子代理提示词自动生成的会话，只匹配会话首条消息）。
+- 建索引时排除明确标记的子代理会话，并按首条消息关键词和重复前缀隐藏其余噪音会话。
 - 给常用会话设置别名，用 `cch @name` 直接恢复，或在列表里按 Tab 快速调出。
 - 支持强制重建缓存或清理缓存后重建。
 
@@ -106,7 +106,12 @@ writer。默认会先关闭持有的 `codex` 进程再恢复；加 `--no-takeove
 ## 黑名单
 
 自动化运行（子代理审查提示词、一次性 JSON 指令等）会留下一堆你几乎不会去恢复的
-会话。`cch` 可以隐藏任何索引内容命中黑名单关键词的会话。
+会话。`cch` 建索引时会先排除带明确子代理标记的会话，再在展示时用手工关键词和
+重复前缀过滤其余噪音会话。
+
+Claude 通过 `subagents/` 路径或 `isSidechain` 元数据识别子代理；Codex 子 thread
+通过 `parent_thread_id` 识别；Kiro 子会话通过 `parent_session_id` 识别。Kiro 的
+`session_created_reason` 没有用于判断，因为普通会话也会写成 `subagent`。
 
 关键词来自两处，会合并使用：
 
@@ -124,8 +129,10 @@ Review Agent
 Post-Analysis Review Agent
 ```
 
-过滤发生在展示阶段，因此修改黑名单后无需重建缓存，下次运行即生效。加
-`--no-blacklist` 可在单次运行中显示全部会话。
+过滤发生在展示阶段，因此修改黑名单后无需重建缓存，下次运行即生效。重复前缀过滤
+同样只看归一化后的首条消息：默认任意 64 字符前缀在剩余会话中出现至少 3 次即隐藏。
+设置 `CCH_DYNAMIC_PREFIX_LENGTH=0` 可关闭，也可通过下方对应变量调整长度和阈值。加
+`--no-blacklist` 可在单次运行中同时绕过关键词和重复前缀过滤。
 
 ## 别名
 
@@ -160,6 +167,8 @@ Post-Analysis Review Agent
 - `CCH_CODEX_TAKEOVER`：设为 `0` 时不关闭占用的 Codex 进程、直接报错，等价于 `--no-takeover`。
 - `CCH_BLACKLIST`：换行分隔的关键词；首条消息命中任一关键词的会话会被隐藏。
 - `CCH_BLACKLIST_FILE`：黑名单文件路径，默认 `~/.config/cch/blacklist`。
+- `CCH_DYNAMIC_PREFIX_LENGTH`：自动重复前缀过滤使用的归一化首条消息前缀长度，默认 `64`；设为 `0` 关闭。
+- `CCH_DYNAMIC_PREFIX_THRESHOLD`：同一前缀达到多少会话时自动隐藏，默认 `3`。
 - `CCH_ALIAS_FILE`：别名文件路径，默认 `~/.config/cch/aliases`。
 
 ## 缓存说明
