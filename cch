@@ -16,7 +16,7 @@ INDEX_FILE="$CACHE_DIR/index.lines"
 PREVIEW_DIR="$CACHE_DIR/previews"
 MAP_FILE="$CACHE_DIR/map.tsv"
 VERSION_FILE="$CACHE_DIR/version"
-CACHE_VERSION="5"
+CACHE_VERSION="6"
 SOURCE="${CCH_SOURCE:-all}"
 FORCE_REBUILD=0
 PRINT_CACHE=0
@@ -619,8 +619,10 @@ if [ "$LIST_ALIASES" -eq 1 ]; then
 fi
 
 rebuild=$FORCE_REBUILD
+reparse_cache=$FORCE_REBUILD
 if [ ! -f "$INDEX_FILE" ] || [ ! -f "$MAP_FILE" ] || [ ! -f "$VERSION_FILE" ] || [ "$(cat "$VERSION_FILE" 2>/dev/null)" != "$CACHE_VERSION" ]; then
     rebuild=1
+    reparse_cache=1
 else
     if [ -d "$CLAUDE_DIR" ]; then
         latest_claude=$(find "$CLAUDE_DIR" -name "*.jsonl" -newer "$INDEX_FILE" -print -quit 2>/dev/null)
@@ -637,7 +639,7 @@ else
 fi
 
 if [ "$rebuild" -eq 1 ]; then
-    python3 - "$CLAUDE_DIR" "$CODEX_DIR" "$KIRO_DIR" "$INDEX_FILE" "$PREVIEW_DIR" "$MAP_FILE" "$VERSION_FILE" "$CACHE_VERSION" <<'PYTHON'
+    python3 - "$CLAUDE_DIR" "$CODEX_DIR" "$KIRO_DIR" "$INDEX_FILE" "$PREVIEW_DIR" "$MAP_FILE" "$VERSION_FILE" "$CACHE_VERSION" "$reparse_cache" <<'PYTHON'
 import json
 import os
 import re
@@ -647,7 +649,8 @@ import shutil
 from pathlib import Path
 from datetime import datetime
 
-claude_dir, codex_dir, kiro_dir, index_file, preview_dir, map_file, version_file, cache_version = sys.argv[1:]
+claude_dir, codex_dir, kiro_dir, index_file, preview_dir, map_file, version_file, cache_version, force_reparse = sys.argv[1:]
+force_reparse = force_reparse == '1'
 mtime_file = map_file + '.mtime'
 
 CONTROL_PREFIXES = (
@@ -991,12 +994,12 @@ for source, root, parser in (
             guessed_id = Path(jsonl_path).stem
             cache_key = (source, jsonl_path)
             cached = None
-            if cache_key in existing:
+            if not force_reparse and cache_key in existing:
                 cached_id, cached_mtime = existing[cache_key]
                 if abs(cached_mtime - mtime) < 1:
                     cached = read_cached_session(source, cached_id, mtime, jsonl_path)
             legacy_key = (source, guessed_id)
-            if cached is None and legacy_key in existing:
+            if not force_reparse and cached is None and legacy_key in existing:
                 cached_id, cached_mtime = existing[legacy_key]
                 if abs(cached_mtime - mtime) < 1:
                     cached = read_cached_session(source, cached_id, mtime, jsonl_path)
