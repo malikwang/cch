@@ -16,7 +16,7 @@ INDEX_FILE="$CACHE_DIR/index.lines"
 PREVIEW_DIR="$CACHE_DIR/previews"
 MAP_FILE="$CACHE_DIR/map.tsv"
 VERSION_FILE="$CACHE_DIR/version"
-CACHE_VERSION="6"
+CACHE_VERSION="7"
 SOURCE="${CCH_SOURCE:-all}"
 FORCE_REBUILD=0
 PRINT_CACHE=0
@@ -742,10 +742,19 @@ def read_cached_session(source, session_id, mtime, path):
         return None
     first_line = ''
     with open(preview_path, 'r', encoding='utf-8', errors='ignore') as preview:
-        for line in preview:
-            if line.startswith('First:'):
-                first_line = one_line(line[6:], 120)
+        preview_lines = preview.readlines()
+    for index, line in enumerate(preview_lines):
+        if line.startswith('First:'):
+            first_line = one_line(line[6:], 120)
+            break
+        if line.rstrip('\n') != 'INITIAL REQUEST':
+            continue
+        for candidate in preview_lines[index + 1:]:
+            candidate = candidate.strip()
+            if candidate:
+                first_line = one_line(candidate, 120)
                 break
+        break
     search_keywords = ''
     if os.path.exists(search_path):
         with open(search_path, 'r', encoding='utf-8', errors='ignore') as search:
