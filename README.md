@@ -143,10 +143,11 @@ Post-Analysis Review Agent
 Filtering happens at display time, so editing the blacklist takes effect on the
 next run without rebuilding the cache. The repeated-prefix filter also examines
 the normalized first message: by default, any 64-character prefix occurring in
-at least three remaining sessions is hidden. Set `CCH_DYNAMIC_PREFIX_LENGTH=0`
-to disable it, or tune the length and threshold with the corresponding
-variables below. Pass `--no-blacklist` to bypass both keyword and repeated-prefix
-filters for one run.
+at least three remaining sessions is hidden. Direct skill/slash-command prompts
+are exempt from this dynamic rule, while explicit subagent and manual keyword
+filters still apply first. Set `CCH_DYNAMIC_PREFIX_LENGTH=0` to disable it, or
+tune the length and threshold with the corresponding variables below. Pass
+`--no-blacklist` to bypass both keyword and repeated-prefix filters for one run.
 
 ## Aliases
 

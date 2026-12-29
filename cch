@@ -113,7 +113,10 @@ blacklist_patterns() {
 # Filter lines whose normalized first-message prefix occurs at least threshold
 # times in the current candidate list. Python is used here instead of awk so
 # prefix_len is a Unicode character count rather than a UTF-8 byte count.
-# The line number before the tab is preserved for map.tsv lookup.
+# Direct user skill/slash-command prompts are deliberately exempt: they can be
+# repeated legitimate entry points. Explicit subagent and manual blacklist
+# filters run earlier in the pipeline and still take precedence. The line
+# number before the tab is preserved for map.tsv lookup.
 dynamic_repeated_prefix_filter() {
     python3 -c '
 import re
@@ -121,6 +124,13 @@ import sys
 
 prefix_len = int(sys.argv[1])
 threshold = int(sys.argv[2])
+direct_skill_prefixes = (
+    "<command-message>",
+    "<attached_file path=\".claude/skills/",
+    "<attached_file path=\".kiro/skills/",
+    "<attached_file path=\".agents/skills/",
+    "$",
+)
 lines = list(sys.stdin)
 entries = []
 counts = {}
@@ -134,6 +144,9 @@ for line in lines:
     first = rest.split(" | ", 1)[0]
     first = re.sub(r"^\[[^]]+\]\s+\[[^]]+\]\s*", "", first)
     normalized = re.sub(r"\s+", " ", first).strip()
+    if normalized.casefold().startswith(direct_skill_prefixes):
+        entries.append((line, None))
+        continue
     if len(normalized) < prefix_len:
         entries.append((line, None))
         continue
