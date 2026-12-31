@@ -646,7 +646,8 @@ else
         [ -n "$latest_codex" ] && rebuild=1
     fi
     if [ -d "$KIRO_DIR" ]; then
-        latest_kiro=$(find "$KIRO_DIR" -name "*.jsonl" -newer "$INDEX_FILE" -print -quit 2>/dev/null)
+        # Directory changes also catch deleted Kiro metadata files.
+        latest_kiro=$(find "$KIRO_DIR" \( -name "*.jsonl" -o -name "*.json" -o -type d \) -newer "$INDEX_FILE" -print -quit 2>/dev/null)
         [ -n "$latest_kiro" ] && rebuild=1
     fi
 fi
@@ -733,12 +734,9 @@ def load_existing():
         with open(mtime_file, 'r', encoding='utf-8', errors='ignore') as handle:
             for line in handle:
                 parts = line.rstrip('\n').split('\t')
-                if len(parts) == 4:
-                    existing[(parts[0], parts[1])] = (parts[2], float(parts[3]))
-                elif len(parts) == 3:
-                    existing[(parts[0], parts[1])] = (parts[1], float(parts[2]))
-                elif len(parts) == 2:
-                    existing[('claude', parts[0])] = (parts[0], float(parts[1]))
+                if len(parts) in (4, 5):
+                    meta_stamp = parts[4] if len(parts) == 5 else None
+                    existing[(parts[0], parts[1])] = (parts[2], float(parts[3]), meta_stamp)
     return existing
 
 
@@ -995,6 +993,32 @@ def is_explicit_subagent(source, path):
     return False
 
 
+def cache_matches(entry, mtime, meta_stamp):
+    session_id, cached_mtime, cached_stamp = entry
+    if cached_mtime != mtime:
+        return False
+    if cached_stamp == meta_stamp:
+        return True
+    # Four-column Kiro entries predate metadata stamps. Reuse only previews
+    # generated after the current sidecar, without rereading the full history.
+    if cached_stamp is None and meta_stamp and meta_stamp != 'missing':
+        preview = os.path.join(preview_dir, cache_name('kiro', session_id))
+        try:
+            return os.stat(preview).st_mtime_ns > int(meta_stamp.split(':')[0])
+        except OSError:
+            return False
+    return False
+
+
+def kiro_meta_stamp(path):
+    try:
+        stat = os.stat(os.path.splitext(path)[0] + '.json')
+    except FileNotFoundError:
+        return 'missing'
+    return f'{stat.st_mtime_ns}:{stat.st_size}'
+
+
+kiro_stamps = {}
 existing = load_existing()
 sessions = []
 seen_keys = set()
@@ -1009,26 +1033,26 @@ for source, root, parser in (
 ):
     for jsonl_path in iter_paths(source, root):
         try:
-            if is_explicit_subagent(source, jsonl_path):
-                skipped_subagents[source] += 1
-                continue
             mtime = os.path.getmtime(jsonl_path)
-            guessed_id = Path(jsonl_path).stem
-            cache_key = (source, jsonl_path)
+            meta_stamp = None
+            if source == 'kiro':
+                meta_stamp = kiro_meta_stamp(jsonl_path)
+                kiro_stamps[jsonl_path] = meta_stamp
+
+            # Only previously accepted sessions have a path-keyed cache entry.
+            # Recheck parent metadata on misses, including sub-second edits.
+            entry = existing.get((source, jsonl_path))
             cached = None
-            if not force_reparse and cache_key in existing:
-                cached_id, cached_mtime = existing[cache_key]
-                if abs(cached_mtime - mtime) < 1:
-                    cached = read_cached_session(source, cached_id, mtime, jsonl_path)
-            legacy_key = (source, guessed_id)
-            if not force_reparse and cached is None and legacy_key in existing:
-                cached_id, cached_mtime = existing[legacy_key]
-                if abs(cached_mtime - mtime) < 1:
-                    cached = read_cached_session(source, cached_id, mtime, jsonl_path)
+            if not force_reparse and entry and cache_matches(entry, mtime, meta_stamp):
+                cached = read_cached_session(source, entry[0], mtime, jsonl_path)
             if cached is not None:
                 sessions.append(cached)
                 seen_keys.add((source, cached[2]))
                 reused += 1
+                continue
+
+            if is_explicit_subagent(source, jsonl_path):
+                skipped_subagents[source] += 1
                 continue
 
             session_id, cwd, messages, first_user_msg = parser(jsonl_path)
@@ -1069,7 +1093,10 @@ with open(index_file, 'w', encoding='utf-8') as index, \
         line = f'[{source}] [{date_str}] {one_line(first_user_msg, 100)} | {search_keywords}'
         index.write(line + '\n')
         mapping.write('\t'.join([str(i), source, safe_field(session_id), safe_field(cwd), safe_field(path)]) + '\n')
-        mtimes.write('\t'.join([source, safe_field(path), safe_field(session_id), str(mtime)]) + '\n')
+        fields = [source, safe_field(path), safe_field(session_id), str(mtime)]
+        if source == 'kiro':
+            fields.append(kiro_stamps[path])
+        mtimes.write('\t'.join(fields) + '\n')
 
 with open(version_file, 'w', encoding='utf-8') as version:
     version.write(cache_version)
